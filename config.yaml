@@ -17,8 +17,5 @@ options:
   robot_ip: "192.168.0.8"
 schema:
   robot_ip: str
-map:
-  - type: bind
-    source: /data
-    target: /data
-    read_only: false
+startup: application
+ingress_entry: /
