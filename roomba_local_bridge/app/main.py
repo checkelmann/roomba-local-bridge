@@ -10,7 +10,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import Settings
 from app.db import Database
 from app.cloud_scraper import CloudScraper
+from app.mqtt_client import RoombaMQTT, RobotState
 from app.api import robot, maps, rooms, favorites, missions, cloud
+
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -24,7 +29,41 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.db = db
         app.state.settings = settings
         app.state.scraper = CloudScraper(db)
+
+        # Try to connect MQTT if robot credentials exist in DB
+        mqtt = None
+        robot_data = await db.get_first_robot()
+        if robot_data:
+            try:
+                mqtt = RoombaMQTT(
+                    ip=robot_data["ip"],
+                    blid=robot_data["blid"],
+                    password=robot_data["mqtt_password"],
+                    port=settings.mqtt_port,
+                )
+                mqtt.connect()
+                logger.info("MQTT client connected to %s", robot_data["ip"])
+            except Exception as e:
+                logger.warning("Could not connect MQTT: %s", e)
+                mqtt = None
+
+        if mqtt is None:
+            # Create a dummy MQTT-like object so API doesn't crash
+            class DummyMQTT:
+                connected = False
+                state = RobotState()
+                def send_command(self, *a, **kw): pass
+            mqtt = DummyMQTT()
+
+        app.state.mqtt = mqtt
+
         yield
+
+        if hasattr(mqtt, 'disconnect') and callable(mqtt.disconnect):
+            try:
+                mqtt.disconnect()
+            except Exception:
+                pass
         await db.close()
 
     app = FastAPI(title="Roomba Local Bridge", lifespan=lifespan)
