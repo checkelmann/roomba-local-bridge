@@ -40,9 +40,9 @@ function toast(msg, type = 'info', duration = 3500) {
 // Detect base path for HA Ingress support
 const BASE = (() => {
   const p = window.location.pathname;
-  // HA ingress URLs look like /api/hassio_ingress/<token>/
+  // HA ingress URLs look like /api/hassio_ingress/<token>/ or /api/hassio_ingress/<token>//
   if (p.includes('/api/hassio_ingress/')) {
-    return p.replace(/\/$/, '');  // strip trailing slash
+    return p.replace(/\/+$/, '');  // strip ALL trailing slashes
   }
   return '';  // direct access, no prefix needed
 })();
