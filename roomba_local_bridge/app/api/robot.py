@@ -21,9 +21,15 @@ class CleanRequest(BaseModel):
 
 @router.get("")
 async def get_status(request: Request) -> dict:
-    mqtt = request.app.state.mqtt
+    mqtt = getattr(request.app.state, "mqtt", None)
+    if mqtt is None:
+        return {"status": "not_configured", "connected": False, "battery": 0, "phase": "unknown"}
+    try:
+        state_dict = mqtt.state.to_dict()
+    except Exception:
+        state_dict = {"status": "unknown", "battery": 0, "phase": "unknown"}
     return {
-        **mqtt.state.to_dict(),
+        **state_dict,
         "connected": mqtt.connected,
     }
 
