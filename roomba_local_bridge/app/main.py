@@ -66,7 +66,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 pass
         await db.close()
 
-    app = FastAPI(title="Roomba Local Bridge", lifespan=lifespan)
+    app = FastAPI(title="Roomba Local Bridge", lifespan=lifespan, redirect_slashes=False)
 
     app.add_middleware(
         CORSMiddleware,
