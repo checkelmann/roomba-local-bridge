@@ -133,7 +133,10 @@ class CloudScraper:
             data = await resp.json(content_type=None)
             if data.get("errorCode", 0) != 0:
                 raise ValueError(f"Gigya login failed: {data.get('errorMessage', 'unknown')}")
-            return data["sessionInfo"]["sessionToken"]
+            logger.info("Gigya login response keys: %s", list(data.keys()))
+            session_info = data.get("sessionInfo", {})
+            logger.info("Gigya sessionInfo keys: %s", list(session_info.keys()))
+            return session_info["sessionToken"]
 
     async def _gigya_get_jwt(self, session: aiohttp.ClientSession, session_token: str, api_key: str) -> str:
         async with session.post(GIGYA_JWT_URL, data={
@@ -143,7 +146,12 @@ class CloudScraper:
             "targetEnv": "mobile",
         }) as resp:
             data = await resp.json(content_type=None)
-            return data["id_token"]
+            if data.get("errorCode", 0) != 0:
+                raise ValueError(f"Gigya JWT failed: {data.get('errorMessage', 'unknown')}")
+            logger.info("Gigya JWT response keys: %s", list(data.keys()))
+            if "id_token" in data:
+                return data["id_token"]
+            raise ValueError(f"No id_token in Gigya JWT response. Keys: {list(data.keys())}")
 
     async def _get_robots(self, session: aiohttp.ClientSession, jwt: str) -> list[dict]:
         headers = {"Authorization": f"Bearer {jwt}"}
