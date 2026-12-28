@@ -9,7 +9,7 @@ from app.db import Database
 
 logger = logging.getLogger(__name__)
 
-GIGYA_API_KEY = "3_rWtvtmR6MHbhBaOgGNre8nbyaWiBjeMDIcLBJ0ohmgLHxVP0WFjnsvPDLBpGTtXN"
+DISCOVERY_URL = "https://disc-prod.iot.irobotapi.com/v1/discover/endpoints?country_code=US"
 GIGYA_LOGIN_URL = "https://accounts.us1.gigya.com/accounts.login"
 GIGYA_JWT_URL = "https://accounts.us1.gigya.com/accounts.getJWT"
 IROBOT_ROBOTS_URL = "https://disc-prod.iot.irobotapi.com/v2/robot"
@@ -39,11 +39,14 @@ class CloudScraper:
 
         try:
             async with aiohttp.ClientSession() as session:
+                logger.info("Discovering API key...")
+                api_key = await self._discover_api_key(session)
+
                 logger.info("Authenticating with Gigya...")
-                gigya_token = await self._gigya_login(session, email, password)
+                gigya_token = await self._gigya_login(session, email, password, api_key)
 
                 logger.info("Getting JWT...")
-                jwt = await self._gigya_get_jwt(session, gigya_token)
+                jwt = await self._gigya_get_jwt(session, gigya_token, api_key)
 
                 logger.info("Fetching robots...")
                 robots = await self._get_robots(session, jwt)
@@ -112,9 +115,17 @@ class CloudScraper:
         for fav in result.favorites:
             await self.db.create_favorite(fav["name"], fav["region_ids"])
 
-    async def _gigya_login(self, session: aiohttp.ClientSession, email: str, password: str) -> str:
+    async def _discover_api_key(self, session: aiohttp.ClientSession) -> str:
+        async with session.get(DISCOVERY_URL) as resp:
+            data = await resp.json(content_type=None)
+            try:
+                return data["gigya"]["api_key"]
+            except (KeyError, TypeError):
+                raise ValueError(f"Could not find Gigya API key in discovery response: {data}")
+
+    async def _gigya_login(self, session: aiohttp.ClientSession, email: str, password: str, api_key: str) -> str:
         async with session.post(GIGYA_LOGIN_URL, data={
-            "apiKey": GIGYA_API_KEY,
+            "apiKey": api_key,
             "loginID": email,
             "password": password,
             "targetEnv": "mobile",
@@ -124,9 +135,9 @@ class CloudScraper:
                 raise ValueError(f"Gigya login failed: {data.get('errorMessage', 'unknown')}")
             return data["sessionInfo"]["sessionToken"]
 
-    async def _gigya_get_jwt(self, session: aiohttp.ClientSession, session_token: str) -> str:
+    async def _gigya_get_jwt(self, session: aiohttp.ClientSession, session_token: str, api_key: str) -> str:
         async with session.post(GIGYA_JWT_URL, data={
-            "apiKey": GIGYA_API_KEY,
+            "apiKey": api_key,
             "oauth_token": session_token,
             "fields": "data.uid",
             "targetEnv": "mobile",
