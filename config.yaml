@@ -1,0 +1,24 @@
+name: "Roomba Local Bridge"
+description: "Local-first Roomba control with map editor"
+version: "0.1.0"
+slug: "roomba_local_bridge"
+url: "https://github.com/checkelmann/roomba-local-bridge"
+arch:
+  - amd64
+  - aarch64
+  - armv7
+init: false
+ingress: true
+ingress_port: 8099
+panel_icon: "mdi:robot-vacuum"
+panel_title: "Roomba"
+homeassistant_api: true
+options:
+  robot_ip: "192.168.0.8"
+schema:
+  robot_ip: str
+map:
+  - type: bind
+    source: /data
+    target: /data
+    read_only: false

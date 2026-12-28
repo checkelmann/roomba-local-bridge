@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Roomba Steuerung</title>
+  <link rel="stylesheet" href="editor.css">
+</head>
+<body>
+  <!-- Header -->
+  <header id="app-header">
+    <div class="header-brand">
+      <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <circle cx="12" cy="12" r="10"/>
+        <circle cx="12" cy="12" r="3"/>
+        <line x1="12" y1="2" x2="12" y2="5"/>
+        <line x1="12" y1="19" x2="12" y2="22"/>
+        <line x1="2" y1="12" x2="5" y2="12"/>
+        <line x1="19" y1="12" x2="22" y2="12"/>
+      </svg>
+      <span class="brand-name">Roomba</span>
+    </div>
+    <div class="header-status" id="header-status">
+      <span class="robot-name" id="robot-name">—</span>
+      <span class="status-badge" id="status-badge">Verbinde…</span>
+      <div class="battery-wrap" id="battery-wrap" title="Akku">
+        <svg class="battery-icon" id="battery-icon" viewBox="0 0 24 12" fill="currentColor">
+          <rect x="0" y="1" width="20" height="10" rx="2" ry="2" fill="none" stroke="currentColor" stroke-width="1.5"/>
+          <rect x="21" y="4" width="3" height="4" rx="1" fill="currentColor"/>
+          <rect id="battery-fill" x="1.5" y="2.5" width="17" height="7" rx="1" fill="currentColor"/>
+        </svg>
+        <span class="battery-pct" id="battery-pct">—</span>
+      </div>
+      <div class="wifi-indicator" id="wifi-indicator" title="Verbindung">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M5 12.55a11 11 0 0 1 14.08 0"/>
+          <path d="M1.42 9a16 16 0 0 1 21.16 0"/>
+          <path d="M8.53 16.11a6 6 0 0 1 6.95 0"/>
+          <circle cx="12" cy="20" r="1" fill="currentColor"/>
+        </svg>
+      </div>
+    </div>
+  </header>
+
+  <!-- Robot Control Bar -->
+  <div class="control-bar" id="control-bar">
+    <button class="btn btn-primary" id="btn-start" onclick="App.command('start')">▶ Starten</button>
+    <button class="btn btn-secondary" id="btn-pause" onclick="App.command('pause')">⏸ Pause</button>
+    <button class="btn btn-secondary" id="btn-resume" onclick="App.command('resume')">▶ Weiter</button>
+    <button class="btn btn-warning" id="btn-stop" onclick="App.command('stop')">⏹ Stoppen</button>
+    <button class="btn btn-secondary" id="btn-dock" onclick="App.command('dock')">⏏ Andocken</button>
+    <button class="btn btn-accent" id="btn-clean-rooms" onclick="App.cleanSelected()" disabled>
+      🧹 Räume reinigen
+    </button>
+  </div>
+
+  <!-- Tabs -->
+  <nav class="tab-nav" role="tablist">
+    <button class="tab-btn active" data-tab="karte" role="tab" aria-selected="true" onclick="App.switchTab('karte')">
+      🗺 Karte
+    </button>
+    <button class="tab-btn" data-tab="raeume" role="tab" aria-selected="false" onclick="App.switchTab('raeume')">
+      🚪 Räume
+    </button>
+    <button class="tab-btn" data-tab="favoriten" role="tab" aria-selected="false" onclick="App.switchTab('favoriten')">
+      ⭐ Favoriten
+    </button>
+    <button class="tab-btn" data-tab="einstellungen" role="tab" aria-selected="false" onclick="App.switchTab('einstellungen')">
+      ⚙ Einstellungen
+    </button>
+  </nav>
+
+  <!-- Tab: Karte -->
+  <section class="tab-panel active" id="tab-karte" role="tabpanel">
+    <div class="map-layout">
+      <div class="map-container">
+        <div class="map-toolbar">
+          <button class="tool-btn active" id="tool-select" onclick="App.setTool('select')" title="Auswählen">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 3l14 9-7 1-4 7z"/></svg>
+            Auswählen
+          </button>
+          <button class="tool-btn" id="tool-split" onclick="App.setTool('split')" title="Teilen">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="2" y1="12" x2="22" y2="12"/><polyline points="8 6 2 12 8 18"/><polyline points="16 6 22 12 16 18"/></svg>
+            Teilen
+          </button>
+          <div class="toolbar-sep"></div>
+          <button class="tool-btn" onclick="App.loadMap()" title="Karte neu laden">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            Neu laden
+          </button>
+          <select class="map-select" id="map-select" onchange="App.selectMap(this.value)">
+            <option value="">Karte wählen…</option>
+          </select>
+        </div>
+        <div class="canvas-wrap" id="canvas-wrap">
+          <canvas id="map-canvas"></canvas>
+          <div class="canvas-hint" id="canvas-hint">Karte wird geladen…</div>
+        </div>
+        <div class="split-controls" id="split-controls" style="display:none">
+          <span class="split-hint">Klicken Sie zwei Punkte, um die Trennlinie zu zeichnen.</span>
+          <button class="btn btn-accent" id="btn-split-confirm" onclick="App.confirmSplit()" disabled>Teilen bestätigen</button>
+          <button class="btn btn-secondary" onclick="App.cancelSplit()">Abbrechen</button>
+        </div>
+      </div>
+
+      <div class="room-panel" id="room-panel">
+        <div class="panel-header">
+          <h3>Räume</h3>
+          <span class="room-count" id="room-count">0 Räume</span>
+        </div>
+        <div class="room-list-mini" id="room-list-mini">
+          <!-- populated by JS -->
+        </div>
+        <div class="panel-actions" id="panel-actions">
+          <button class="btn btn-secondary btn-sm" id="btn-select-all" onclick="App.selectAllRooms()">Alle wählen</button>
+          <button class="btn btn-secondary btn-sm" id="btn-clear-sel" onclick="App.clearSelection()">Auswahl löschen</button>
+          <button class="btn btn-accent btn-sm" id="btn-merge-mini" onclick="App.openMergeDialog()" disabled>Zusammenführen</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab: Räume -->
+  <section class="tab-panel" id="tab-raeume" role="tabpanel">
+    <div class="section-header">
+      <h2>Räume verwalten</h2>
+      <button class="btn btn-secondary btn-sm" onclick="App.loadRooms()">↻ Aktualisieren</button>
+    </div>
+    <div class="room-grid" id="room-grid">
+      <!-- populated by JS -->
+    </div>
+  </section>
+
+  <!-- Tab: Favoriten -->
+  <section class="tab-panel" id="tab-favoriten" role="tabpanel">
+    <div class="section-header">
+      <h2>Favoriten</h2>
+    </div>
+    <div class="card create-favorite-card">
+      <h3>Neuer Favorit</h3>
+      <div class="form-row">
+        <input type="text" id="fav-name" placeholder="Name des Favoriten" class="input-field">
+        <button class="btn btn-accent" onclick="App.createFavorite()">Erstellen</button>
+      </div>
+      <p class="hint-text" id="fav-hint">Wählen Sie zuerst Räume auf der Karte aus.</p>
+    </div>
+    <div class="favorites-list" id="favorites-list">
+      <!-- populated by JS -->
+    </div>
+
+    <div class="section-header" style="margin-top:2rem">
+      <h2>Missionshistorie</h2>
+      <button class="btn btn-secondary btn-sm" onclick="App.loadMissions()">↻ Aktualisieren</button>
+    </div>
+    <div class="table-wrap">
+      <table class="data-table" id="missions-table">
+        <thead>
+          <tr>
+            <th>Datum</th>
+            <th>Dauer</th>
+            <th>Fläche</th>
+            <th>Status</th>
+            <th>Fehler</th>
+          </tr>
+        </thead>
+        <tbody id="missions-tbody">
+          <tr><td colspan="5" class="table-empty">Lade Missionen…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Tab: Einstellungen -->
+  <section class="tab-panel" id="tab-einstellungen" role="tabpanel">
+    <div class="settings-layout">
+      <div class="card">
+        <h3>Roboter-Info</h3>
+        <dl class="info-list" id="robot-info-list">
+          <dt>Name</dt><dd id="info-name">—</dd>
+          <dt>Status</dt><dd id="info-status">—</dd>
+          <dt>Phase</dt><dd id="info-phase">—</dd>
+          <dt>Akku</dt><dd id="info-battery">—</dd>
+          <dt>Behälter voll</dt><dd id="info-bin">—</dd>
+          <dt>Verbunden</dt><dd id="info-connected">—</dd>
+        </dl>
+      </div>
+
+      <div class="card">
+        <h3>Cloud-Import</h3>
+        <p class="hint-text">Importiert Karten und Räume vom iRobot Cloud-Dienst.</p>
+        <form id="import-form" onsubmit="App.startImport(event)">
+          <div class="form-group">
+            <label for="import-email">E-Mail</label>
+            <input type="email" id="import-email" class="input-field" placeholder="iRobot-Konto E-Mail" required>
+          </div>
+          <div class="form-group">
+            <label for="import-password">Passwort</label>
+            <input type="password" id="import-password" class="input-field" placeholder="Passwort" required>
+          </div>
+          <div class="form-group">
+            <label for="import-ip">Roboter-IP</label>
+            <input type="text" id="import-ip" class="input-field" placeholder="z.B. 192.168.1.42" required>
+          </div>
+          <button type="submit" class="btn btn-accent" id="btn-import">Importieren starten</button>
+        </form>
+        <div class="import-status" id="import-status" style="display:none">
+          <div class="progress-bar-wrap">
+            <div class="progress-bar" id="import-progress"></div>
+          </div>
+          <p id="import-status-text">Importiere…</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Merge Dialog -->
+  <div class="modal-overlay" id="merge-modal" style="display:none" onclick="App.closeMergeDialog(event)">
+    <div class="modal">
+      <h3>Räume zusammenführen</h3>
+      <p id="merge-rooms-preview">—</p>
+      <div class="form-group">
+        <label for="merge-name">Neuer Name</label>
+        <input type="text" id="merge-name" class="input-field" placeholder="Name des zusammengeführten Raums">
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-accent" onclick="App.confirmMerge()">Zusammenführen</button>
+        <button class="btn btn-secondary" onclick="App.closeMergeDialog()">Abbrechen</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <script src="editor.js" type="module"></script>
+</body>
+</html>

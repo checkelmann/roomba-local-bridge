@@ -1,0 +1,4 @@
+configuration:
+  robot_ip:
+    name: "Roboter IP-Adresse"
+    description: "Die lokale IP-Adresse deines Roomba Roboters"
