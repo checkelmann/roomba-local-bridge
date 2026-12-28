@@ -37,13 +37,23 @@ function toast(msg, type = 'info', duration = 3500) {
   setTimeout(() => el.remove(), duration);
 }
 
+// Detect base path for HA Ingress support
+const BASE = (() => {
+  const p = window.location.pathname;
+  // HA ingress URLs look like /api/hassio_ingress/<token>/
+  if (p.includes('/api/hassio_ingress/')) {
+    return p.replace(/\/$/, '');  // strip trailing slash
+  }
+  return '';  // direct access, no prefix needed
+})();
+
 async function api(method, path, body) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
-  const res = await fetch('/api' + path, opts);
+  const res = await fetch(BASE + '/api' + path, opts);
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
     try { const j = await res.json(); msg = j.detail || j.message || msg; } catch {}
@@ -166,7 +176,7 @@ async function loadRobotStatus() {
 
 function connectSSE() {
   if (state.sseSource) return;
-  const es = new EventSource('/api/robot/stream');
+  const es = new EventSource(BASE + '/api/robot/stream');
   state.sseSource = es;
 
   es.onmessage = (ev) => {
@@ -260,7 +270,7 @@ async function loadMapImage(id) {
       hint.textContent = 'Karte nicht verfügbar';
       resolve();
     };
-    img.src = `/api/maps/${id}/image?t=${Date.now()}`;
+    img.src = `${BASE}/api/maps/${id}/image?t=${Date.now()}`;
   });
 }
 
