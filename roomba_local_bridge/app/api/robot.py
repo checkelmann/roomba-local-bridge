@@ -11,6 +11,14 @@ from pydantic import BaseModel
 router = APIRouter(prefix="/api/robot", tags=["robot"])
 
 
+@router.get("/debug")
+async def debug(request: Request) -> dict:
+    has_mqtt = hasattr(request.app.state, "mqtt")
+    mqtt = getattr(request.app.state, "mqtt", None)
+    mqtt_type = type(mqtt).__name__ if mqtt else "None"
+    return {"has_mqtt": has_mqtt, "mqtt_type": mqtt_type, "version": "0.1.1"}
+
+
 class CommandRequest(BaseModel):
     command: str  # start, stop, pause, resume, dock
 
