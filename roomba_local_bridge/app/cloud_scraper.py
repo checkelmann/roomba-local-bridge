@@ -119,7 +119,7 @@ class CloudScraper:
             "password": password,
             "targetEnv": "mobile",
         }) as resp:
-            data = await resp.json()
+            data = await resp.json(content_type=None)
             if data.get("errorCode", 0) != 0:
                 raise ValueError(f"Gigya login failed: {data.get('errorMessage', 'unknown')}")
             return data["sessionInfo"]["sessionToken"]
@@ -131,13 +131,13 @@ class CloudScraper:
             "fields": "data.uid",
             "targetEnv": "mobile",
         }) as resp:
-            data = await resp.json()
+            data = await resp.json(content_type=None)
             return data["id_token"]
 
     async def _get_robots(self, session: aiohttp.ClientSession, jwt: str) -> list[dict]:
         headers = {"Authorization": f"Bearer {jwt}"}
         async with session.get(IROBOT_ROBOTS_URL, headers=headers) as resp:
-            data = await resp.json()
+            data = await resp.json(content_type=None)
             return data if isinstance(data, list) else data.get("robots", [])
 
     async def _get_maps(self, session: aiohttp.ClientSession, jwt: str, blid: str) -> list[dict]:
@@ -148,7 +148,7 @@ class CloudScraper:
                 if resp.status != 200:
                     logger.warning("Could not fetch maps: HTTP %d", resp.status)
                     return []
-                data = await resp.json()
+                data = await resp.json(content_type=None)
                 return data if isinstance(data, list) else [data]
         except Exception as e:
             logger.warning("Maps fetch failed: %s", e)
@@ -162,7 +162,7 @@ class CloudScraper:
                 if resp.status != 200:
                     logger.warning("Could not fetch favorites: HTTP %d", resp.status)
                     return []
-                data = await resp.json()
+                data = await resp.json(content_type=None)
                 return data if isinstance(data, list) else []
         except Exception as e:
             logger.warning("Favorites fetch failed: %s", e)
