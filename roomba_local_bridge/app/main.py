@@ -15,6 +15,7 @@ from app.api import robot, maps, rooms, favorites, missions, cloud
 
 import logging
 
+logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(name)s: %(message)s")
 logger = logging.getLogger(__name__)
 
 
