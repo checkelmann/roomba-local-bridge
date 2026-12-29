@@ -544,6 +544,11 @@ class CloudScraper:
                           or data.get("points")
                           or [])
             logger.info("UMF map keys: %s, points2d count: %d", list(map_obj.keys()), len(points_src))
+            if points_src:
+                sample = points_src[:3]
+                logger.info("points2d sample: %s", sample)
+                logger.info("points2d resolved: %d entries, sample keys: %s",
+                            len(points), list(points.keys())[:5] if points else [])
             for pt in points_src:
                 if isinstance(pt, dict):
                     pid = str(pt.get("id", ""))
