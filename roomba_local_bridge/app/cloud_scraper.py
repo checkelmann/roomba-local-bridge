@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import logging
-import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from urllib.parse import urlparse, urlencode, quote
 
 import aiohttp
 
@@ -30,6 +33,7 @@ class _DiscoveryInfo:
     api_key: str
     datacenter_domain: str
     http_base: str
+    http_base_auth: str
 
 
 @dataclass
@@ -37,6 +41,87 @@ class _GigyaCredentials:
     uid: str
     uid_signature: str
     signature_timestamp: str
+
+
+@dataclass
+class _AwsCredentials:
+    access_key_id: str
+    secret_key: str
+    session_token: str
+    region: str
+
+
+def _sigv4_headers(
+    creds: _AwsCredentials,
+    method: str,
+    url: str,
+    query_params: dict[str, str] | None = None,
+    body: str = "",
+) -> dict[str, str]:
+    """Generate AWS SigV4 signed headers for a request."""
+    parsed = urlparse(url)
+    host = parsed.netloc
+    path = parsed.path or "/"
+
+    now = datetime.now(timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+
+    # Canonical query string
+    if query_params:
+        canonical_qs = "&".join(
+            f"{quote(k, safe='')}={quote(v, safe='')}"
+            for k, v in sorted(query_params.items())
+        )
+    else:
+        canonical_qs = ""
+
+    payload_hash = hashlib.sha256(body.encode()).hexdigest()
+
+    canonical_headers = (
+        f"host:{host}\n"
+        f"x-amz-date:{amz_date}\n"
+        f"x-amz-security-token:{creds.session_token}\n"
+    )
+    signed_headers = "host;x-amz-date;x-amz-security-token"
+
+    canonical_request = (
+        f"{method}\n{path}\n{canonical_qs}\n"
+        f"{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    )
+
+    service = "execute-api"
+    scope = f"{date_stamp}/{creds.region}/{service}/aws4_request"
+    string_to_sign = (
+        f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n"
+        + hashlib.sha256(canonical_request.encode()).hexdigest()
+    )
+
+    def _sign(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    signing_key = _sign(
+        _sign(
+            _sign(
+                _sign(f"AWS4{creds.secret_key}".encode(), date_stamp),
+                creds.region,
+            ),
+            service,
+        ),
+        "aws4_request",
+    )
+
+    signature = hmac.new(signing_key, string_to_sign.encode(), hashlib.sha256).hexdigest()
+
+    return {
+        "Host": host,
+        "X-Amz-Date": amz_date,
+        "X-Amz-Security-Token": creds.session_token,
+        "Authorization": (
+            f"AWS4-HMAC-SHA256 Credential={creds.access_key_id}/{scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        ),
+    }
 
 
 class CloudScraper:
@@ -69,12 +154,22 @@ class CloudScraper:
                 robot_data = robots[blid]
                 mqtt_password = robot_data.get("password", "")
 
-                logger.info("Robot found: blid=%s name=%s", blid, robot_data.get("name", "?"))
+                logger.info("Robot found: blid=%s name=%s sku=%s", blid, robot_data.get("name", "?"), robot_data.get("sku", "?"))
 
-                # Get maps and favorites using the token from login
-                token = login_data.get("token", "")
-                maps_data = await self._get_maps(session, token, blid, discovery)
-                favorites_data = await self._get_favorites(session, token, blid, discovery)
+                # Extract AWS credentials for authenticated API calls
+                cred_data = login_data.get("credentials", {})
+                aws_creds = _AwsCredentials(
+                    access_key_id=cred_data.get("AccessKeyId", ""),
+                    secret_key=cred_data.get("SecretKey", ""),
+                    session_token=cred_data.get("SessionToken", ""),
+                    region=cred_data.get("CognitoId", "us-east-1").split(":")[0],
+                )
+
+                logger.info("AWS credentials obtained, region=%s", aws_creds.region)
+
+                # Fetch maps using SigV4-authenticated requests
+                maps_data = await self._get_maps(session, aws_creds, blid, discovery)
+                favorites_data = await self._get_favorites(session, aws_creds, blid, discovery)
 
                 result = CloudImportResult(
                     robot_blid=blid,
@@ -130,19 +225,20 @@ class CloudScraper:
     async def _discover(self, session: aiohttp.ClientSession) -> _DiscoveryInfo:
         async with session.get(DISCOVERY_URL) as resp:
             data = await resp.json(content_type=None)
-            logger.info("Discovery response keys: %s", list(data.keys()))
             gigya = data.get("gigya", {})
             current = data.get("current_deployment", "")
             deployments = data.get("deployments", {})
             deployment = deployments.get(current, {})
-            http_base = deployment.get("httpBase", "")
-            if not http_base:
-                # fallback to httpBaseAuth
-                http_base = deployment.get("httpBaseAuth", "https://unauth1.prod.iot.irobotapi.com")
+            http_base = deployment.get("httpBase", "https://unauth1.prod.iot.irobotapi.com")
+            http_base_auth = deployment.get("httpBaseAuth", "")
+            if not http_base_auth:
+                http_base_auth = http_base
+            logger.info("Discovery: httpBase=%s httpBaseAuth=%s", http_base, http_base_auth)
             return _DiscoveryInfo(
                 api_key=gigya.get("api_key", ""),
                 datacenter_domain=gigya.get("datacenter_domain", "us1.gigya.com"),
                 http_base=http_base,
+                http_base_auth=http_base_auth,
             )
 
     async def _gigya_login(
@@ -194,35 +290,118 @@ class CloudScraper:
                 raise ValueError(f"iRobot login failed: {data}")
             return data
 
+    async def _sigv4_get(
+        self, session: aiohttp.ClientSession, aws_creds: _AwsCredentials, url: str,
+        query_params: dict[str, str] | None = None,
+    ) -> aiohttp.ClientResponse:
+        """Make a SigV4-authenticated GET request."""
+        headers = _sigv4_headers(aws_creds, "GET", url, query_params)
+        full_url = url
+        if query_params:
+            full_url = f"{url}?{urlencode(query_params)}"
+        return await session.get(full_url, headers=headers)
+
     async def _get_maps(
-        self, session: aiohttp.ClientSession, token: str, blid: str, discovery: _DiscoveryInfo
+        self, session: aiohttp.ClientSession, aws_creds: _AwsCredentials, blid: str, discovery: _DiscoveryInfo
     ) -> list[dict]:
-        # Try authenticated endpoint first, fall back to discovery-based URL
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        url = f"{discovery.http_base}/v2/robot/{blid}/missions/pmaps"
+        base = discovery.http_base_auth.rstrip("/")
+        url = f"{base}/v1/p2maps"
+        query = {"robotId": blid, "visible": "true"}
         try:
-            async with session.get(url, headers=headers) as resp:
+            async with await self._sigv4_get(session, aws_creds, url, query) as resp:
                 if resp.status != 200:
-                    logger.warning("Could not fetch maps: HTTP %d", resp.status)
+                    body = await resp.text()
+                    logger.warning("Could not fetch maps: HTTP %d — %s", resp.status, body[:500])
                     return []
                 data = await resp.json(content_type=None)
-                return data if isinstance(data, list) else [data]
+                logger.info("Maps response: %d entries", len(data) if isinstance(data, list) else 1)
+
+                maps_list = data if isinstance(data, list) else [data]
+                result = []
+                for m in maps_list:
+                    p2map_id = m.get("p2map_id", "")
+                    active_vid = m.get("active_p2mapv_id", "")
+
+                    # Fetch map version to get room names
+                    rooms = []
+                    if p2map_id and active_vid:
+                        rooms = await self._get_map_rooms(session, aws_creds, p2map_id, active_vid, discovery)
+
+                    result.append({
+                        "pmap_id": p2map_id,
+                        "user_pmapv_id": active_vid,
+                        "name": m.get("name", ""),
+                        "rooms": rooms,
+                    })
+                return result
         except Exception as e:
             logger.warning("Maps fetch failed: %s", e)
             return []
 
-    async def _get_favorites(
-        self, session: aiohttp.ClientSession, token: str, blid: str, discovery: _DiscoveryInfo
+    async def _get_map_rooms(
+        self, session: aiohttp.ClientSession, aws_creds: _AwsCredentials,
+        p2map_id: str, version_id: str, discovery: _DiscoveryInfo,
     ) -> list[dict]:
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        url = f"{discovery.http_base}/v2/robot/{blid}/favorites"
+        """Fetch map version document to get region/room names."""
+        base = discovery.http_base_auth.rstrip("/")
+        url = f"{base}/v1/p2maps/{p2map_id}/versions/{version_id}"
         try:
-            async with session.get(url, headers=headers) as resp:
+            async with await self._sigv4_get(session, aws_creds, url) as resp:
+                if resp.status != 200:
+                    logger.warning("Could not fetch map version: HTTP %d", resp.status)
+                    return []
+                data = await resp.json(content_type=None)
+
+                # Rooms are in geojson_details.regions
+                regions = []
+                geojson = data.get("geojson_details", {})
+                for region in geojson.get("regions", []):
+                    regions.append({
+                        "region_id": region.get("id", ""),
+                        "name": region.get("name", f"Room {region.get('id', '?')}"),
+                        "type": region.get("region_type", "rid"),
+                    })
+
+                logger.info("Map %s has %d regions", p2map_id, len(regions))
+                return regions
+        except Exception as e:
+            logger.warning("Map version fetch failed: %s", e)
+            return []
+
+    async def _get_favorites(
+        self, session: aiohttp.ClientSession, aws_creds: _AwsCredentials, blid: str, discovery: _DiscoveryInfo
+    ) -> list[dict]:
+        base = discovery.http_base_auth.rstrip("/")
+        url = f"{base}/v1/user/favorites"
+        query = {"app_edition": "1"}
+        try:
+            async with await self._sigv4_get(session, aws_creds, url, query) as resp:
                 if resp.status != 200:
                     logger.warning("Could not fetch favorites: HTTP %d", resp.status)
                     return []
                 data = await resp.json(content_type=None)
-                return data if isinstance(data, list) else []
+                if not isinstance(data, list):
+                    return []
+
+                result = []
+                for fav in data:
+                    name = fav.get("name", "")
+                    # Extract region IDs from the favorite's command
+                    region_ids = []
+                    command = fav.get("command", {})
+                    if isinstance(command, str):
+                        import json
+                        try:
+                            command = json.loads(command)
+                        except (json.JSONDecodeError, TypeError):
+                            command = {}
+                    for region in command.get("regions", []):
+                        rid = region.get("region_id", "")
+                        if rid:
+                            region_ids.append(rid)
+                    if name:
+                        result.append({"name": name, "region_ids": region_ids})
+                return result
         except Exception as e:
             logger.warning("Favorites fetch failed: %s", e)
             return []
