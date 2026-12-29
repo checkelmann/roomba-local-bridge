@@ -311,6 +311,7 @@ class HAMqttBridge:
 
         # Vacuum attributes (rooms, pmap_id etc.)
         attrs = {
+            "_mqtt_uid": uid,
             "rooms": {r["name"]: r["region_id"] for r in self._rooms},
             "pmap_id": self._pmap_id,
             "user_pmapv_id": self._user_pmapv_id,
