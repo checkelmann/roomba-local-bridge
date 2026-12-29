@@ -535,10 +535,15 @@ class CloudScraper:
 
         # Format 2: UMF format - regions nested inside maps[].regions[]
         for map_obj in data.get("maps", []):
-            # Build point lookup — points may be at map level or nested
+            # Build point lookup — UMF uses points2d (array of {id, x, y})
             points = {}
-            points_src = map_obj.get("points", data.get("points", []))
-            logger.info("UMF map keys: %s, points count: %d", list(map_obj.keys()), len(points_src))
+            # Try multiple possible keys for the points array
+            points_src = (map_obj.get("points2d")
+                          or map_obj.get("points")
+                          or data.get("points2d")
+                          or data.get("points")
+                          or [])
+            logger.info("UMF map keys: %s, points2d count: %d", list(map_obj.keys()), len(points_src))
             for pt in points_src:
                 if isinstance(pt, dict):
                     pid = str(pt.get("id", ""))
