@@ -191,7 +191,7 @@ class HAMqttBridge:
         # Vacuum entity — HA auto-detects features from configured topics
         obj_id = self._robot_name.lower().replace(" ", "_")
         self._publish_config(f"{DISCOVERY_PREFIX}/vacuum/{uid}/config", {
-            "name": self._robot_name,
+            "name": None,
             "unique_id": f"{uid}_vacuum",
             "object_id": f"{obj_id}_local",
             "device": self._device_info,
@@ -268,6 +268,13 @@ class HAMqttBridge:
         self._client.publish(
             f"{TOPIC_PREFIX}/{uid}/availability", "online", retain=True
         )
+
+        # Publish initial state so entity doesn't show "unknown"
+        self._client.publish(f"{TOPIC_PREFIX}/{uid}/vacuum/state", "docked", retain=True)
+        self._client.publish(f"{TOPIC_PREFIX}/{uid}/battery/state", "0", retain=True)
+        self._client.publish(f"{TOPIC_PREFIX}/{uid}/status/state", "idle", retain=True)
+        self._client.publish(f"{TOPIC_PREFIX}/{uid}/phase/state", "idle", retain=True)
+        self._client.publish(f"{TOPIC_PREFIX}/{uid}/bin_full/state", "OFF", retain=True)
 
         logger.info("Published MQTT discovery for %s (%s)", self._robot_name, uid)
 
