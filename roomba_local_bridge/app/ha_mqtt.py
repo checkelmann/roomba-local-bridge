@@ -41,7 +41,7 @@ class HAMqttBridge:
             self._pmap_id = map_data.get("pmap_id", "")
             self._user_pmapv_id = map_data.get("user_pmapv_id", "")
 
-        # Get MQTT broker details: prefer env vars from run.sh, fall back to Supervisor API
+        # Get MQTT broker details: env vars > Supervisor API > defaults
         host = os.environ.get("MQTT_HOST", "")
         port_str = os.environ.get("MQTT_PORT", "")
         username = os.environ.get("MQTT_USERNAME", "")
@@ -53,13 +53,15 @@ class HAMqttBridge:
         else:
             logger.info("No MQTT env vars, trying Supervisor API")
             broker = await self._get_mqtt_config()
-            if not broker:
-                logger.error("Could not get MQTT broker config")
-                return
-            host = broker.get("host", "core-mosquitto")
-            port = broker.get("port", 1883)
-            username = broker.get("username", "")
-            password = broker.get("password", "")
+            if broker:
+                host = broker.get("host", "core-mosquitto")
+                port = broker.get("port", 1883)
+                username = broker.get("username", "")
+                password = broker.get("password", "")
+            if not host or not username:
+                logger.warning("Supervisor API did not return MQTT creds, using HA defaults")
+                host = host or "core-mosquitto"
+                port = port if isinstance(port, int) else 1883
 
         logger.info("Connecting to HA MQTT broker at %s:%d", host, port)
 

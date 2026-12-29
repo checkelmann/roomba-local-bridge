@@ -1,6 +1,6 @@
 name: "Roomba Local Bridge"
 description: "Local-first Roomba control with map editor"
-version: "0.4.3"
+version: "0.4.4"
 slug: "roomba_local_bridge"
 url: "https://github.com/checkelmann/roomba-local-bridge"
 arch:
@@ -15,11 +15,20 @@ panel_title: "Roomba"
 homeassistant_api: true
 hassio_api: true
 hassio_role: admin
+auth_api: true
 services:
   - mqtt:need
 options:
   robot_ip: "192.168.0.8"
+  mqtt_host: "core-mosquitto"
+  mqtt_port: 1883
+  mqtt_username: ""
+  mqtt_password: ""
 schema:
   robot_ip: str
+  mqtt_host: str?
+  mqtt_port: int?
+  mqtt_username: str?
+  mqtt_password: str?
 startup: application
 ingress_entry: /
