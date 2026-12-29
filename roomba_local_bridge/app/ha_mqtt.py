@@ -182,27 +182,24 @@ class HAMqttBridge:
             "name": self._robot_name,
             "manufacturer": "iRobot",
             "model": "Roomba Combo j7+",
-            "sw_version": "",
-            "via_device": "roomba_local_bridge",
         }
 
     def _publish_discovery(self):
         """Publish MQTT discovery configs for all entities."""
         uid = self._unique_id
 
-        # Vacuum entity
+        # Vacuum entity — HA auto-detects features from configured topics
         self._publish_config(f"{DISCOVERY_PREFIX}/vacuum/{uid}/config", {
-            "name": None,  # Use device name
+            "name": None,
             "unique_id": f"{uid}_vacuum",
             "object_id": self._robot_name.lower().replace(" ", "_"),
             "device": self._device_info,
-            "schema": "state",
             "state_topic": f"{TOPIC_PREFIX}/{uid}/vacuum/state",
             "command_topic": f"{TOPIC_PREFIX}/{uid}/vacuum/set",
             "json_attributes_topic": f"{TOPIC_PREFIX}/{uid}/vacuum/attributes",
-            "supported_features": ["start", "stop", "pause", "return_home",
-                                   "battery", "status", "clean_spot"],
             "fan_speed_list": ["eco", "normal", "boost"],
+            "set_fan_speed_topic": f"{TOPIC_PREFIX}/{uid}/vacuum/set_fan_speed",
+            "send_command_topic": f"{TOPIC_PREFIX}/{uid}/vacuum/send_command",
             "availability_topic": f"{TOPIC_PREFIX}/{uid}/availability",
             "payload_available": "online",
             "payload_not_available": "offline",
