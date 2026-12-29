@@ -17,14 +17,13 @@ SUPERVISOR_API = "http://supervisor/core/api"
 
 
 def _connect_mqtt(app, robot_ip: str) -> None:
-    """Connect (or reconnect) MQTT after import."""
-    db = app.state.db
-    scraper = app.state.scraper
-    # Get robot data that was just saved
+    """Connect (or reconnect) MQTT and HA bridge after import."""
     import asyncio
-    loop = asyncio.get_event_loop()
 
     async def _do_connect():
+        db = app.state.db
+        ha_bridge = app.state.ha_bridge
+
         robot = await db.get_first_robot()
         if not robot:
             logger.warning("No robot in DB after import, cannot connect MQTT")
@@ -39,15 +38,37 @@ def _connect_mqtt(app, robot_ip: str) -> None:
                 pass
 
         try:
+            def on_state_change(state, changed):
+                ha_bridge.publish_state(state.to_dict())
+
             mqtt = RoombaMQTT(
                 ip=robot["ip"],
                 blid=robot["blid"],
                 password=robot["mqtt_password"],
                 port=8883,
+                on_state_change=on_state_change,
             )
             mqtt.connect()
             app.state.mqtt = mqtt
             logger.info("MQTT reconnected to robot at %s after import", robot["ip"])
+
+            # Start HA bridge
+            all_rooms = await db.list_rooms()
+            first_map = await db.list_maps()
+            map_data = first_map[0] if first_map else None
+
+            def on_ha_command(command, params):
+                logger.info("HA command: %s params=%s", command, params)
+                mqtt.send_command(command, params)
+
+            await ha_bridge.start(robot, all_rooms, map_data, on_command=on_ha_command)
+
+            # Publish map image
+            if map_data:
+                full_map = await db.get_map(map_data["pmap_id"])
+                if full_map and full_map.get("bitmap"):
+                    ha_bridge.publish_map_image(full_map["bitmap"])
+
         except Exception as e:
             logger.error("MQTT connect after import failed: %s", e)
 
