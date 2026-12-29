@@ -7,7 +7,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlparse, urlencode, quote
 
+import asyncio
+import json
+import ssl
+
 import aiohttp
+import paho.mqtt.client as paho_mqtt
 
 from app.db import Database
 
@@ -167,8 +172,11 @@ class CloudScraper:
 
                 logger.info("AWS credentials obtained, region=%s", aws_creds.region)
 
-                # Fetch maps using SigV4-authenticated requests
-                maps_data = await self._get_maps(session, aws_creds, blid, discovery)
+                # Step 1: Get pmap info from robot via MQTT shadow state
+                pmap_info = await self._get_pmap_from_robot(robot_ip, blid, mqtt_password)
+
+                # Step 2: Fetch maps using per-robot endpoint with known pmap IDs
+                maps_data = await self._get_maps(session, aws_creds, blid, discovery, pmap_info)
                 favorites_data = await self._get_favorites(session, aws_creds, blid, discovery)
 
                 result = CloudImportResult(
@@ -221,6 +229,84 @@ class CloudScraper:
 
         for fav in result.favorites:
             await self.db.create_favorite(fav["name"], fav["region_ids"])
+
+    async def _get_pmap_from_robot(self, ip: str, blid: str, password: str) -> list[dict]:
+        """Connect to robot via MQTT and read pmap IDs from shadow state."""
+        logger.info("Connecting to robot MQTT to get pmap info...")
+        result: list[dict] = []
+        event = asyncio.Event()
+
+        def on_connect(client, userdata, flags, rc, properties=None):
+            if rc == 0:
+                logger.info("MQTT connected to robot for pmap extraction")
+                client.subscribe(f"$aws/things/{blid}/shadow/update")
+                client.subscribe(f"$aws/things/{blid}/shadow/get/accepted")
+                client.publish(f"$aws/things/{blid}/shadow/get", "", qos=0)
+            else:
+                logger.error("MQTT connect failed rc=%d", rc)
+                event.set()
+
+        def on_message(client, userdata, msg):
+            try:
+                payload = json.loads(msg.payload.decode())
+                reported = payload.get("state", {}).get("reported", {})
+                if not reported:
+                    return
+
+                # Extract pmaps: [{pmap_id: version_id}, ...]
+                pmaps = reported.get("pmaps", [])
+                if pmaps:
+                    for pmap_entry in pmaps:
+                        for pmap_id, version_id in pmap_entry.items():
+                            result.append({"pmap_id": pmap_id, "version_id": version_id})
+                    logger.info("Got %d pmaps from robot: %s", len(result), result)
+
+                # Also try cleanSchedule2 for user_pmapv_id
+                cs2 = reported.get("cleanSchedule2", [])
+                if cs2:
+                    for sched in cs2:
+                        pid = sched.get("pmap_id", "")
+                        vid = sched.get("user_pmapv_id", "")
+                        if pid and vid:
+                            # Add as alternate version if not already present
+                            existing = [r for r in result if r["pmap_id"] == pid]
+                            if existing:
+                                existing[0]["user_pmapv_id"] = vid
+                            else:
+                                result.append({"pmap_id": pid, "version_id": vid})
+                            logger.info("cleanSchedule2: pmap_id=%s user_pmapv_id=%s", pid, vid)
+
+                if result:
+                    event.set()
+            except Exception as e:
+                logger.warning("MQTT pmap parse error: %s", e)
+
+        client = paho_mqtt.Client(
+            client_id=blid,
+            protocol=paho_mqtt.MQTTv311,
+            callback_api_version=paho_mqtt.CallbackAPIVersion.VERSION2,
+        )
+        client.username_pw_set(blid, password)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        client.tls_set_context(ctx)
+        client.on_connect = on_connect
+        client.on_message = on_message
+
+        try:
+            client.connect(ip, 8883, keepalive=30)
+            client.loop_start()
+            # Wait up to 15 seconds for pmap data
+            await asyncio.wait_for(asyncio.get_event_loop().run_in_executor(None, lambda: event.wait(15)), timeout=20)
+        except asyncio.TimeoutError:
+            logger.warning("Timeout waiting for pmap data from robot")
+        finally:
+            client.loop_stop()
+            client.disconnect()
+
+        logger.info("Pmap extraction result: %s", result)
+        return result
 
     async def _discover(self, session: aiohttp.ClientSession) -> _DiscoveryInfo:
         async with session.get(DISCOVERY_URL) as resp:
@@ -302,71 +388,161 @@ class CloudScraper:
         return await session.get(full_url, headers=headers)
 
     async def _get_maps(
-        self, session: aiohttp.ClientSession, aws_creds: _AwsCredentials, blid: str, discovery: _DiscoveryInfo
+        self, session: aiohttp.ClientSession, aws_creds: _AwsCredentials, blid: str,
+        discovery: _DiscoveryInfo, pmap_info: list[dict] | None = None,
     ) -> list[dict]:
         base = discovery.http_base_auth.rstrip("/")
+        result = []
+
+        # Strategy 1: Use pmap IDs from robot MQTT state (most reliable)
+        if pmap_info:
+            for pinfo in pmap_info:
+                pmap_id = pinfo["pmap_id"]
+                version_ids = [pinfo["version_id"]]
+                if "user_pmapv_id" in pinfo and pinfo["user_pmapv_id"] != pinfo["version_id"]:
+                    version_ids.append(pinfo["user_pmapv_id"])
+
+                rooms = []
+                used_version = ""
+                for vid in version_ids:
+                    rooms = await self._get_map_rooms(session, aws_creds, blid, pmap_id, vid, discovery)
+                    if rooms:
+                        used_version = vid
+                        break
+
+                result.append({
+                    "pmap_id": pmap_id,
+                    "user_pmapv_id": used_version or version_ids[0],
+                    "name": "",
+                    "rooms": rooms,
+                })
+
+            if any(m["rooms"] for m in result):
+                return result
+
+        # Strategy 2: List maps via per-robot endpoint /v1/{blid}/pmaps
+        logger.info("Trying per-robot pmaps endpoint...")
+        url = f"{base}/v1/{blid}/pmaps"
+        try:
+            async with await self._sigv4_get(session, aws_creds, url) as resp:
+                body = await resp.text()
+                logger.info("GET /v1/{blid}/pmaps → HTTP %d, body=%s", resp.status, body[:1000])
+                if resp.status == 200:
+                    data = json.loads(body)
+                    maps_list = data if isinstance(data, list) else [data]
+                    for m in maps_list:
+                        p2map_id = m.get("p2map_id", m.get("pmap_id", ""))
+                        active_vid = m.get("active_p2mapv_id", m.get("active_pmapv_id", ""))
+                        if p2map_id and active_vid:
+                            rooms = await self._get_map_rooms(session, aws_creds, blid, p2map_id, active_vid, discovery)
+                            result.append({
+                                "pmap_id": p2map_id,
+                                "user_pmapv_id": active_vid,
+                                "name": m.get("name", ""),
+                                "rooms": rooms,
+                            })
+                    if result:
+                        return result
+        except Exception as e:
+            logger.warning("Per-robot pmaps failed: %s", e)
+
+        # Strategy 3: Fall back to old generic endpoint
+        logger.info("Trying generic p2maps endpoint...")
         url = f"{base}/v1/p2maps"
         query = {"robotId": blid, "visible": "true"}
         try:
             async with await self._sigv4_get(session, aws_creds, url, query) as resp:
-                if resp.status != 200:
-                    body = await resp.text()
-                    logger.warning("Could not fetch maps: HTTP %d — %s", resp.status, body[:500])
-                    return []
-                data = await resp.json(content_type=None)
-                logger.info("Maps response: %d entries", len(data) if isinstance(data, list) else 1)
-
-                maps_list = data if isinstance(data, list) else [data]
-                result = []
-                for m in maps_list:
-                    p2map_id = m.get("p2map_id", "")
-                    active_vid = m.get("active_p2mapv_id", "")
-
-                    # Fetch map version to get room names
-                    rooms = []
-                    if p2map_id and active_vid:
-                        rooms = await self._get_map_rooms(session, aws_creds, p2map_id, active_vid, discovery)
-
-                    result.append({
-                        "pmap_id": p2map_id,
-                        "user_pmapv_id": active_vid,
-                        "name": m.get("name", ""),
-                        "rooms": rooms,
-                    })
-                return result
+                body = await resp.text()
+                logger.info("GET /v1/p2maps → HTTP %d, body=%s", resp.status, body[:1000])
+                if resp.status == 200:
+                    data = json.loads(body)
+                    maps_list = data if isinstance(data, list) else [data]
+                    for m in maps_list:
+                        p2map_id = m.get("p2map_id", "")
+                        active_vid = m.get("active_p2mapv_id", "")
+                        if p2map_id and active_vid:
+                            rooms = await self._get_map_rooms(session, aws_creds, blid, p2map_id, active_vid, discovery)
+                            result.append({
+                                "pmap_id": p2map_id,
+                                "user_pmapv_id": active_vid,
+                                "name": m.get("name", ""),
+                                "rooms": rooms,
+                            })
         except Exception as e:
-            logger.warning("Maps fetch failed: %s", e)
-            return []
+            logger.warning("Generic p2maps failed: %s", e)
+
+        return result
 
     async def _get_map_rooms(
         self, session: aiohttp.ClientSession, aws_creds: _AwsCredentials,
-        p2map_id: str, version_id: str, discovery: _DiscoveryInfo,
+        blid: str, pmap_id: str, version_id: str, discovery: _DiscoveryInfo,
     ) -> list[dict]:
-        """Fetch map version document to get region/room names."""
+        """Fetch map version document to get region/room names. Tries multiple endpoints."""
         base = discovery.http_base_auth.rstrip("/")
-        url = f"{base}/v1/p2maps/{p2map_id}/versions/{version_id}"
-        try:
-            async with await self._sigv4_get(session, aws_creds, url) as resp:
-                if resp.status != 200:
-                    logger.warning("Could not fetch map version: HTTP %d", resp.status)
-                    return []
-                data = await resp.json(content_type=None)
+        regions = []
 
-                # Rooms are in geojson_details.regions
-                regions = []
-                geojson = data.get("geojson_details", {})
-                for region in geojson.get("regions", []):
-                    regions.append({
-                        "region_id": region.get("id", ""),
-                        "name": region.get("name", f"Room {region.get('id', '?')}"),
-                        "type": region.get("region_type", "rid"),
-                    })
+        # Try per-robot versioned endpoint first (most likely to work)
+        endpoints = [
+            f"{base}/v1/{blid}/pmaps/{pmap_id}/versions/{version_id}",
+            f"{base}/v1/{blid}/pmaps/{pmap_id}/versions/{version_id}/umf",
+            f"{base}/v1/p2maps/{pmap_id}/versions/{version_id}",
+        ]
 
-                logger.info("Map %s has %d regions", p2map_id, len(regions))
-                return regions
-        except Exception as e:
-            logger.warning("Map version fetch failed: %s", e)
-            return []
+        for url in endpoints:
+            try:
+                async with await self._sigv4_get(session, aws_creds, url) as resp:
+                    body = await resp.text()
+                    logger.info("GET %s → HTTP %d, body=%s",
+                                url.replace(base, ""), resp.status, body[:500])
+                    if resp.status != 200:
+                        continue
+                    data = json.loads(body)
+
+                    # Try multiple known locations for room data
+                    regions = self._extract_regions(data)
+                    if regions:
+                        logger.info("Found %d regions from %s", len(regions), url.replace(base, ""))
+                        return regions
+            except Exception as e:
+                logger.warning("Endpoint %s failed: %s", url.replace(base, ""), e)
+
+        return regions
+
+    @staticmethod
+    def _extract_regions(data: dict) -> list[dict]:
+        """Extract region/room info from various response formats."""
+        regions = []
+
+        # Format 1: geojson_details.regions (standard p2maps response)
+        geojson = data.get("geojson_details", {})
+        for region in geojson.get("regions", []):
+            regions.append({
+                "region_id": str(region.get("id", "")),
+                "name": region.get("name", f"Room {region.get('id', '?')}"),
+                "type": region.get("region_type", "rid"),
+            })
+        if regions:
+            return regions
+
+        # Format 2: UMF format - regions at top level or nested
+        for region in data.get("regions", []):
+            regions.append({
+                "region_id": str(region.get("id", region.get("region_id", ""))),
+                "name": region.get("name", f"Room {region.get('id', '?')}"),
+                "type": region.get("region_type", region.get("type", "rid")),
+            })
+        if regions:
+            return regions
+
+        # Format 3: Check for rooms key
+        for room in data.get("rooms", []):
+            regions.append({
+                "region_id": str(room.get("id", room.get("region_id", ""))),
+                "name": room.get("name", f"Room {room.get('id', '?')}"),
+                "type": room.get("type", "rid"),
+            })
+
+        return regions
 
     async def _get_favorites(
         self, session: aiohttp.ClientSession, aws_creds: _AwsCredentials, blid: str, discovery: _DiscoveryInfo
