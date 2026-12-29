@@ -64,6 +64,7 @@ class HAMqttBridge:
         self._client.on_connect = self._on_connect
         self._client.on_message = self._on_message
 
+        logger.info("HA MQTT: connecting with user=%s host=%s port=%d", username, host, port)
         try:
             self._client.connect(host, port, keepalive=60)
             self._client.loop_start()
@@ -96,8 +97,10 @@ class HAMqttBridge:
             return {"host": "core-mosquitto", "port": 1883}
 
     def _on_connect(self, client, userdata, flags, rc, properties=None):
-        if rc != 0:
-            logger.error("HA MQTT connect failed rc=%d", rc)
+        # paho v2 uses ReasonCode objects
+        rc_val = rc.value if hasattr(rc, 'value') else rc
+        if rc_val != 0:
+            logger.error("HA MQTT connect failed: %s (rc=%s)", rc, rc_val)
             return
 
         self._connected = True
