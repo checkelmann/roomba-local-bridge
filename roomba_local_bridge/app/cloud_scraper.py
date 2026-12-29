@@ -594,7 +594,7 @@ class CloudScraper:
 
     @staticmethod
     def _render_map_from_umf(umf_data: dict, rooms: list[dict]) -> bytes | None:
-        """Render a PNG map image from UMF polygon data."""
+        """Render a PNG map image from UMF polygon data. Also updates room polygons to pixel coords."""
         try:
             import io
             from PIL import Image, ImageDraw
@@ -615,16 +615,18 @@ class CloudScraper:
             min_y, max_y = min(ys), max(ys)
 
             # Add padding
-            pad = 20
-            width = max_x - min_x + 2 * pad
-            height = max_y - min_y + 2 * pad
+            pad_frac = 0.05
+            raw_w = max_x - min_x
+            raw_h = max_y - min_y
+            pad = max(raw_w, raw_h) * pad_frac + 1
+            width = raw_w + 2 * pad
+            height = raw_h + 2 * pad
 
-            # Scale to reasonable image size (max 800px)
-            scale = min(800 / max(width, 1), 800 / max(height, 1), 1.0)
-            if scale < 0.1:
-                scale = 0.1
-            img_w = int(width * scale)
-            img_h = int(height * scale)
+            # Scale to reasonable image size (target ~800px on longest side)
+            target = 800
+            scale = target / max(width, height, 1)
+            img_w = max(int(width * scale), 100)
+            img_h = max(int(height * scale), 100)
 
             img = Image.new('RGBA', (img_w, img_h), (13, 13, 26, 255))
             draw = ImageDraw.Draw(img)
@@ -640,12 +642,17 @@ class CloudScraper:
                 if len(poly) < 3:
                     continue
 
-                # Transform coordinates to image space
+                # Transform coordinates to pixel space
                 img_poly = []
+                pixel_poly = []
                 for pt in poly:
-                    px = int((pt[0] - min_x + pad) * scale)
-                    py = int((pt[1] - min_y + pad) * scale)
-                    img_poly.append((px, py))
+                    px = (pt[0] - min_x + pad) * scale
+                    py = (pt[1] - min_y + pad) * scale
+                    img_poly.append((int(px), int(py)))
+                    pixel_poly.append([round(px, 1), round(py, 1)])
+
+                # Update room polygon to pixel coordinates for frontend rendering
+                room["polygon"] = pixel_poly
 
                 color = palette[i % len(palette)]
                 fill = color + (80,)  # semi-transparent
@@ -654,7 +661,8 @@ class CloudScraper:
 
             buf = io.BytesIO()
             img.save(buf, format='PNG')
-            logger.info("Generated map image: %dx%d, %d bytes", img_w, img_h, buf.tell())
+            logger.info("Generated map image: %dx%d, %d bytes, scale=%.1f",
+                        img_w, img_h, buf.tell(), scale)
             return buf.getvalue()
         except ImportError:
             logger.warning("Pillow not installed, cannot render map image")
