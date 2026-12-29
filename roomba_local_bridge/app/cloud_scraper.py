@@ -535,11 +535,17 @@ class CloudScraper:
 
         # Format 2: UMF format - regions nested inside maps[].regions[]
         for map_obj in data.get("maps", []):
-            # Build point lookup from map's points array
+            # Build point lookup — points may be at map level or nested
             points = {}
-            for pt in map_obj.get("points", []):
-                pid = str(pt.get("id", ""))
-                points[pid] = (pt.get("x", 0), pt.get("y", 0))
+            points_src = map_obj.get("points", data.get("points", []))
+            logger.info("UMF map keys: %s, points count: %d", list(map_obj.keys()), len(points_src))
+            for pt in points_src:
+                if isinstance(pt, dict):
+                    pid = str(pt.get("id", ""))
+                    points[pid] = (pt.get("x", 0), pt.get("y", 0))
+                elif isinstance(pt, (list, tuple)) and len(pt) >= 3:
+                    # [id, x, y] format
+                    points[str(pt[0])] = (pt[1], pt[2])
 
             for region in map_obj.get("regions", []):
                 rid = str(region.get("id", ""))
@@ -556,6 +562,11 @@ class CloudScraper:
                             pt = points.get(str(pid))
                             if pt:
                                 polygon.append(list(pt))
+                    if not polygon:
+                        logger.warning("Region %s: %d point IDs but 0 resolved. Sample IDs: %s, available keys sample: %s",
+                                       rid, sum(len(r) for r in geom["ids"]),
+                                       str(geom["ids"][0][:3]) if geom["ids"] else "[]",
+                                       str(list(points.keys())[:5]))
 
                 regions.append({
                     "region_id": rid,
