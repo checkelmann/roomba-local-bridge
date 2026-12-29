@@ -552,7 +552,12 @@ class CloudScraper:
             for pt in points_src:
                 if isinstance(pt, dict):
                     pid = str(pt.get("id", ""))
-                    points[pid] = (pt.get("x", 0), pt.get("y", 0))
+                    # UMF uses "coordinates": [x, y] format
+                    coords = pt.get("coordinates")
+                    if coords and isinstance(coords, (list, tuple)) and len(coords) >= 2:
+                        points[pid] = (coords[0], coords[1])
+                    else:
+                        points[pid] = (pt.get("x", 0), pt.get("y", 0))
                 elif isinstance(pt, (list, tuple)) and len(pt) >= 3:
                     # [id, x, y] format
                     points[str(pt[0])] = (pt[1], pt[2])
