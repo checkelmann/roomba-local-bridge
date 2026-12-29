@@ -917,6 +917,32 @@ async function startImport(event) {
 }
 
 // ============================================================
+// Import from Roomba+ (HA)
+// ============================================================
+
+async function startHaImport() {
+  const btn = document.getElementById('btn-import-ha');
+  const status = document.getElementById('ha-import-status');
+  btn.disabled = true;
+  status.textContent = 'Importiere von Roomba+…';
+
+  try {
+    const result = await api('POST', '/cloud/import-from-ha');
+    status.textContent = `Importiert: ${result.rooms} Räume, ${result.zones} Zonen, ${result.favorites} Favoriten (Karte: ${result.map_name})`;
+    status.style.color = 'var(--success, green)';
+    toast('Roomba+ Import erfolgreich', 'success');
+    await loadMaps();
+    await loadRooms();
+  } catch (e) {
+    status.textContent = `Fehler: ${e.message}`;
+    status.style.color = 'var(--danger, red)';
+    toast(`Import-Fehler: ${e.message}`, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ============================================================
 // Helpers
 // ============================================================
 
@@ -980,6 +1006,7 @@ window.App = {
   loadFavorites,
   loadMissions,
   startImport,
+  startHaImport,
 };
 
 // Boot

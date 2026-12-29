@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 
+import aiohttp
 from fastapi import APIRouter, Request, HTTPException
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/cloud", tags=["cloud"])
+logger = logging.getLogger(__name__)
+
+SUPERVISOR_API = "http://supervisor/core/api"
 
 
 class ImportRequest(BaseModel):
@@ -31,3 +37,143 @@ async def import_status(request: Request) -> dict:
         "status": scraper.status,
         "error": scraper.error_message,
     }
+
+
+@router.post("/import-from-ha")
+async def import_from_ha(request: Request) -> dict:
+    """Import room data from Roomba+ HA integration entities."""
+    db = request.app.state.db
+    token = os.environ.get("SUPERVISOR_TOKEN", "")
+    if not token:
+        raise HTTPException(500, "No SUPERVISOR_TOKEN — is this running as an HA add-on?")
+
+    headers = {"Authorization": f"Bearer {token}"}
+
+    async with aiohttp.ClientSession() as session:
+        # Find the Roomba+ zone select entity that has room data
+        zone_entity = await _find_zone_select_entity(session, headers)
+        if not zone_entity:
+            raise HTTPException(404, "No Roomba+ zone select entity found in HA")
+
+        attrs = zone_entity.get("attributes", {})
+        pmap_id = attrs.get("pmap_id", "")
+        map_name = attrs.get("map_name", "Main Map")
+        segment_type = attrs.get("segment_type", {})
+        region_icons = attrs.get("region_icons", {})
+        zone_room = attrs.get("zone_room", {})
+        region_areas = attrs.get("region_areas_m2", {})
+
+        if not pmap_id:
+            raise HTTPException(404, "No pmap_id found in Roomba+ entity")
+
+        # Get robot info from our DB (should exist from cloud import)
+        robot = await db.get_first_robot()
+        blid = robot["blid"] if robot else ""
+
+        # Save map
+        await db.upsert_map(
+            pmap_id=pmap_id,
+            robot_blid=blid,
+            user_pmapv_id="",
+            bitmap=None,
+            metadata=None,
+        )
+
+        # Build room list from segment_type (rooms only, not zones)
+        rooms_saved = 0
+        region_id_counter = 0
+        for name, seg_type in segment_type.items():
+            if seg_type == "room":
+                await db.upsert_room(
+                    region_id=str(region_id_counter),
+                    map_id=pmap_id,
+                    name=name,
+                    room_type="rid",
+                    polygon=[],
+                )
+                rooms_saved += 1
+                region_id_counter += 1
+
+        # Also save zones
+        zones_saved = 0
+        for name, seg_type in segment_type.items():
+            if seg_type == "zone":
+                await db.upsert_room(
+                    region_id=f"z{region_id_counter}",
+                    map_id=pmap_id,
+                    name=name,
+                    room_type="zid",
+                    polygon=[],
+                )
+                zones_saved += 1
+                region_id_counter += 1
+
+        # Import favorites from vacuum entity
+        favs_saved = 0
+        vacuum_state = await _find_vacuum_entity(session, headers)
+        if vacuum_state:
+            favorites = vacuum_state.get("attributes", {}).get("favorites", [])
+            for fav in favorites:
+                fav_name = fav.get("name", "")
+                if fav_name:
+                    await db.create_favorite(fav_name, [])
+                    favs_saved += 1
+
+        logger.info(
+            "HA import complete: map=%s, %d rooms, %d zones, %d favorites",
+            pmap_id, rooms_saved, zones_saved, favs_saved,
+        )
+
+        return {
+            "ok": True,
+            "pmap_id": pmap_id,
+            "map_name": map_name,
+            "rooms": rooms_saved,
+            "zones": zones_saved,
+            "favorites": favs_saved,
+        }
+
+
+async def _find_zone_select_entity(session: aiohttp.ClientSession, headers: dict) -> dict | None:
+    """Find the Roomba+ cloud zone select entity via HA API."""
+    url = f"{SUPERVISOR_API}/states"
+    try:
+        async with session.get(url, headers=headers) as resp:
+            if resp.status != 200:
+                logger.warning("Failed to fetch HA states: HTTP %d", resp.status)
+                return None
+            states = await resp.json()
+            for state in states:
+                eid = state.get("entity_id", "")
+                if eid.startswith("select.") and "cloud_zone" in eid:
+                    attrs = state.get("attributes", {})
+                    if "pmap_id" in attrs and "segment_type" in attrs:
+                        logger.info("Found Roomba+ zone entity: %s", eid)
+                        return state
+    except Exception as e:
+        logger.warning("HA API query failed: %s", e)
+    return None
+
+
+async def _find_vacuum_entity(session: aiohttp.ClientSession, headers: dict) -> dict | None:
+    """Find the Roomba+ vacuum entity via HA API."""
+    url = f"{SUPERVISOR_API}/states"
+    try:
+        async with session.get(url, headers=headers) as resp:
+            if resp.status != 200:
+                return None
+            states = await resp.json()
+            for state in states:
+                eid = state.get("entity_id", "")
+                if eid.startswith("vacuum.") and "robby" in eid.lower():
+                    return state
+            # Fallback: any vacuum with roomba-style attributes
+            for state in states:
+                eid = state.get("entity_id", "")
+                if eid.startswith("vacuum."):
+                    attrs = state.get("attributes", {})
+                    if "favorites" in attrs:
+                        return state
+    except Exception as e:
+        logger.warning("HA API vacuum query failed: %s", e)
+    return None
