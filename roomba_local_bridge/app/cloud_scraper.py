@@ -483,8 +483,8 @@ class CloudScraper:
 
         # Try per-robot versioned endpoint first (most likely to work)
         endpoints = [
-            f"{base}/v1/{blid}/pmaps/{pmap_id}/versions/{version_id}",
             f"{base}/v1/{blid}/pmaps/{pmap_id}/versions/{version_id}/umf",
+            f"{base}/v1/{blid}/pmaps/{pmap_id}/versions/{version_id}",
             f"{base}/v1/p2maps/{pmap_id}/versions/{version_id}",
         ]
 
@@ -524,22 +524,26 @@ class CloudScraper:
         if regions:
             return regions
 
-        # Format 2: UMF format - regions at top level or nested
+        # Format 2: UMF format - regions nested inside maps[].regions[]
+        for map_obj in data.get("maps", []):
+            for region in map_obj.get("regions", []):
+                rid = str(region.get("id", ""))
+                name = region.get("name", f"Room {rid}")
+                rtype = region.get("type", region.get("region_type", "rid"))
+                regions.append({
+                    "region_id": rid,
+                    "name": name,
+                    "type": rtype,
+                })
+        if regions:
+            return regions
+
+        # Format 3: Flat regions at top level
         for region in data.get("regions", []):
             regions.append({
                 "region_id": str(region.get("id", region.get("region_id", ""))),
                 "name": region.get("name", f"Room {region.get('id', '?')}"),
                 "type": region.get("region_type", region.get("type", "rid")),
-            })
-        if regions:
-            return regions
-
-        # Format 3: Check for rooms key
-        for room in data.get("rooms", []):
-            regions.append({
-                "region_id": str(room.get("id", room.get("region_id", ""))),
-                "name": room.get("name", f"Room {room.get('id', '?')}"),
-                "type": room.get("type", "rid"),
             })
 
         return regions
