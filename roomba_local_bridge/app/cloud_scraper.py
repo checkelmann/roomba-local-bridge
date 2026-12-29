@@ -10,6 +10,7 @@ from urllib.parse import urlparse, urlencode, quote
 import asyncio
 import json
 import ssl
+import threading
 
 import aiohttp
 import paho.mqtt.client as paho_mqtt
@@ -234,7 +235,7 @@ class CloudScraper:
         """Connect to robot via MQTT and read pmap IDs from shadow state."""
         logger.info("Connecting to robot MQTT to get pmap info...")
         result: list[dict] = []
-        event = asyncio.Event()
+        got_data = threading.Event()
 
         def on_connect(client, userdata, flags, rc, properties=None):
             if rc == 0:
@@ -244,7 +245,7 @@ class CloudScraper:
                 client.publish(f"$aws/things/{blid}/shadow/get", "", qos=0)
             else:
                 logger.error("MQTT connect failed rc=%d", rc)
-                event.set()
+                got_data.set()
 
         def on_message(client, userdata, msg):
             try:
@@ -268,7 +269,6 @@ class CloudScraper:
                         pid = sched.get("pmap_id", "")
                         vid = sched.get("user_pmapv_id", "")
                         if pid and vid:
-                            # Add as alternate version if not already present
                             existing = [r for r in result if r["pmap_id"] == pid]
                             if existing:
                                 existing[0]["user_pmapv_id"] = vid
@@ -277,7 +277,7 @@ class CloudScraper:
                             logger.info("cleanSchedule2: pmap_id=%s user_pmapv_id=%s", pid, vid)
 
                 if result:
-                    event.set()
+                    got_data.set()
             except Exception as e:
                 logger.warning("MQTT pmap parse error: %s", e)
 
@@ -297,10 +297,10 @@ class CloudScraper:
         try:
             client.connect(ip, 8883, keepalive=30)
             client.loop_start()
-            # Wait up to 15 seconds for pmap data
-            await asyncio.wait_for(asyncio.get_event_loop().run_in_executor(None, lambda: event.wait(15)), timeout=20)
-        except asyncio.TimeoutError:
-            logger.warning("Timeout waiting for pmap data from robot")
+            # Wait up to 15 seconds for pmap data (threading.Event supports timeout)
+            await asyncio.get_event_loop().run_in_executor(None, lambda: got_data.wait(15))
+        except Exception as e:
+            logger.warning("Error getting pmap from robot: %s", e)
         finally:
             client.loop_stop()
             client.disconnect()
