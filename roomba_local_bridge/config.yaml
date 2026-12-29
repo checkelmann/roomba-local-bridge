@@ -1,6 +1,6 @@
 name: "Roomba Local Bridge"
 description: "Local-first Roomba control with map editor"
-version: "0.4.2"
+version: "0.4.3"
 slug: "roomba_local_bridge"
 url: "https://github.com/checkelmann/roomba-local-bridge"
 arch:
@@ -14,7 +14,7 @@ panel_icon: "mdi:robot-vacuum"
 panel_title: "Roomba"
 homeassistant_api: true
 hassio_api: true
-hassio_role: default
+hassio_role: admin
 services:
   - mqtt:need
 options:
