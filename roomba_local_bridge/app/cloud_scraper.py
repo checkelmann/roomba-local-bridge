@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from dataclasses import dataclass, field
 
 import aiohttp
@@ -10,9 +11,6 @@ from app.db import Database
 logger = logging.getLogger(__name__)
 
 DISCOVERY_URL = "https://disc-prod.iot.irobotapi.com/v1/discover/endpoints?country_code=US"
-GIGYA_LOGIN_URL = "https://accounts.us1.gigya.com/accounts.login"
-GIGYA_JWT_URL = "https://accounts.us1.gigya.com/accounts.getJWT"
-IROBOT_ROBOTS_URL = "https://disc-prod.iot.irobotapi.com/v2/robot"
 
 
 @dataclass
@@ -27,6 +25,20 @@ class CloudImportResult:
     favorites: list[dict] = field(default_factory=list)
 
 
+@dataclass
+class _DiscoveryInfo:
+    api_key: str
+    datacenter_domain: str
+    http_base: str
+
+
+@dataclass
+class _GigyaCredentials:
+    uid: str
+    uid_signature: str
+    signature_timestamp: str
+
+
 class CloudScraper:
     def __init__(self, db: Database) -> None:
         self.db = db
@@ -39,30 +51,30 @@ class CloudScraper:
 
         try:
             async with aiohttp.ClientSession() as session:
-                logger.info("Discovering API key...")
-                api_key = await self._discover_api_key(session)
+                logger.info("Discovering endpoints...")
+                discovery = await self._discover(session)
 
                 logger.info("Authenticating with Gigya...")
-                gigya_token = await self._gigya_login(session, email, password, api_key)
+                gigya_creds = await self._gigya_login(session, email, password, discovery)
 
-                logger.info("Getting JWT...")
-                jwt = await self._gigya_get_jwt(session, gigya_token, api_key)
+                logger.info("Logging into iRobot cloud...")
+                login_data = await self._irobot_login(session, gigya_creds, discovery)
 
-                logger.info("Fetching robots...")
-                robots = await self._get_robots(session, jwt)
-
+                robots = login_data.get("robots", {})
                 if not robots:
                     raise ValueError("No robots found in iRobot account")
 
-                robot_data = robots[0]
-                blid = robot_data.get("blid", "")
+                # robots is a dict keyed by blid
+                blid = next(iter(robots))
+                robot_data = robots[blid]
                 mqtt_password = robot_data.get("password", "")
 
-                logger.info("Fetching maps and rooms...")
-                maps_data = await self._get_maps(session, jwt, blid)
+                logger.info("Robot found: blid=%s name=%s", blid, robot_data.get("name", "?"))
 
-                logger.info("Fetching favorites...")
-                favorites_data = await self._get_favorites(session, jwt, blid)
+                # Get maps and favorites using the token from login
+                token = login_data.get("token", "")
+                maps_data = await self._get_maps(session, token, blid, discovery)
+                favorites_data = await self._get_favorites(session, token, blid, discovery)
 
                 result = CloudImportResult(
                     robot_blid=blid,
@@ -115,53 +127,79 @@ class CloudScraper:
         for fav in result.favorites:
             await self.db.create_favorite(fav["name"], fav["region_ids"])
 
-    async def _discover_api_key(self, session: aiohttp.ClientSession) -> str:
+    async def _discover(self, session: aiohttp.ClientSession) -> _DiscoveryInfo:
         async with session.get(DISCOVERY_URL) as resp:
             data = await resp.json(content_type=None)
-            try:
-                return data["gigya"]["api_key"]
-            except (KeyError, TypeError):
-                raise ValueError(f"Could not find Gigya API key in discovery response: {data}")
+            logger.info("Discovery response keys: %s", list(data.keys()))
+            gigya = data.get("gigya", {})
+            current = data.get("current_deployment", "")
+            deployments = data.get("deployments", {})
+            deployment = deployments.get(current, {})
+            http_base = deployment.get("httpBase", "")
+            if not http_base:
+                # fallback to httpBaseAuth
+                http_base = deployment.get("httpBaseAuth", "https://unauth1.prod.iot.irobotapi.com")
+            return _DiscoveryInfo(
+                api_key=gigya.get("api_key", ""),
+                datacenter_domain=gigya.get("datacenter_domain", "us1.gigya.com"),
+                http_base=http_base,
+            )
 
-    async def _gigya_login(self, session: aiohttp.ClientSession, email: str, password: str, api_key: str) -> str:
-        async with session.post(GIGYA_LOGIN_URL, data={
-            "apiKey": api_key,
+    async def _gigya_login(
+        self, session: aiohttp.ClientSession, email: str, password: str, discovery: _DiscoveryInfo
+    ) -> _GigyaCredentials:
+        url = f"https://accounts.{discovery.datacenter_domain}/accounts.login"
+        async with session.post(url, data={
+            "loginMode": "standard",
             "loginID": email,
             "password": password,
+            "include": "profile,data,emails,subscriptions,preferences,",
+            "includeUserInfo": "true",
             "targetEnv": "mobile",
+            "source": "showScreenSet",
+            "sdk": "ios_swift_1.3.0",
+            "sessionExpiration": "-2",
+            "apikey": discovery.api_key,
         }) as resp:
             data = await resp.json(content_type=None)
-            if data.get("errorCode", 0) != 0:
-                raise ValueError(f"Gigya login failed: {data.get('errorMessage', 'unknown')}")
-            logger.info("Gigya login response keys: %s", list(data.keys()))
-            session_info = data.get("sessionInfo", {})
-            logger.info("Gigya sessionInfo keys: %s", list(session_info.keys()))
-            return session_info["sessionToken"]
+            error_code = data.get("errorCode", 0)
+            if error_code != 0:
+                msg = data.get("errorMessage", "unknown")
+                if error_code == 403041 or "temporarily locked" in msg.lower():
+                    raise ValueError(f"Account temporarily locked: {msg}")
+                raise ValueError(f"Gigya login failed: {msg}")
+            return _GigyaCredentials(
+                uid=data["UID"],
+                uid_signature=data["UIDSignature"],
+                signature_timestamp=str(data["signatureTimestamp"]),
+            )
 
-    async def _gigya_get_jwt(self, session: aiohttp.ClientSession, session_token: str, api_key: str) -> str:
-        async with session.post(GIGYA_JWT_URL, data={
-            "apiKey": api_key,
-            "oauth_token": session_token,
-            "fields": "data.uid",
-            "targetEnv": "mobile",
-        }) as resp:
+    async def _irobot_login(
+        self, session: aiohttp.ClientSession, creds: _GigyaCredentials, discovery: _DiscoveryInfo
+    ) -> dict:
+        url = f"{discovery.http_base}/v2/login"
+        payload = {
+            "app_id": "ANDROID-C7FB240E-DF34-42D7-AE4E-A8C17079A294",
+            "assume_robot_ownership": "0",
+            "gigya": {
+                "signature": creds.uid_signature,
+                "timestamp": creds.signature_timestamp,
+                "uid": creds.uid,
+            },
+        }
+        async with session.post(url, json=payload) as resp:
             data = await resp.json(content_type=None)
-            if data.get("errorCode", 0) != 0:
-                raise ValueError(f"Gigya JWT failed: {data.get('errorMessage', 'unknown')}")
-            logger.info("Gigya JWT response keys: %s", list(data.keys()))
-            if "id_token" in data:
-                return data["id_token"]
-            raise ValueError(f"No id_token in Gigya JWT response. Keys: {list(data.keys())}")
+            logger.info("iRobot login response keys: %s", list(data.keys()))
+            if "robots" not in data:
+                raise ValueError(f"iRobot login failed: {data}")
+            return data
 
-    async def _get_robots(self, session: aiohttp.ClientSession, jwt: str) -> list[dict]:
-        headers = {"Authorization": f"Bearer {jwt}"}
-        async with session.get(IROBOT_ROBOTS_URL, headers=headers) as resp:
-            data = await resp.json(content_type=None)
-            return data if isinstance(data, list) else data.get("robots", [])
-
-    async def _get_maps(self, session: aiohttp.ClientSession, jwt: str, blid: str) -> list[dict]:
-        headers = {"Authorization": f"Bearer {jwt}"}
-        url = f"{IROBOT_ROBOTS_URL}/{blid}/missions/pmaps"
+    async def _get_maps(
+        self, session: aiohttp.ClientSession, token: str, blid: str, discovery: _DiscoveryInfo
+    ) -> list[dict]:
+        # Try authenticated endpoint first, fall back to discovery-based URL
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        url = f"{discovery.http_base}/v2/robot/{blid}/missions/pmaps"
         try:
             async with session.get(url, headers=headers) as resp:
                 if resp.status != 200:
@@ -173,9 +211,11 @@ class CloudScraper:
             logger.warning("Maps fetch failed: %s", e)
             return []
 
-    async def _get_favorites(self, session: aiohttp.ClientSession, jwt: str, blid: str) -> list[dict]:
-        headers = {"Authorization": f"Bearer {jwt}"}
-        url = f"{IROBOT_ROBOTS_URL}/{blid}/favorites"
+    async def _get_favorites(
+        self, session: aiohttp.ClientSession, token: str, blid: str, discovery: _DiscoveryInfo
+    ) -> list[dict]:
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        url = f"{discovery.http_base}/v2/robot/{blid}/favorites"
         try:
             async with session.get(url, headers=headers) as resp:
                 if resp.status != 200:

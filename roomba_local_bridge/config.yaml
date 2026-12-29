@@ -1,6 +1,6 @@
 name: "Roomba Local Bridge"
 description: "Local-first Roomba control with map editor"
-version: "0.1.8"
+version: "0.1.9"
 slug: "roomba_local_bridge"
 url: "https://github.com/checkelmann/roomba-local-bridge"
 arch:
