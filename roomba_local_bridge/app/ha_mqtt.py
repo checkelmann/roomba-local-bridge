@@ -189,10 +189,11 @@ class HAMqttBridge:
         uid = self._unique_id
 
         # Vacuum entity — HA auto-detects features from configured topics
+        obj_id = self._robot_name.lower().replace(" ", "_")
         self._publish_config(f"{DISCOVERY_PREFIX}/vacuum/{uid}/config", {
-            "name": None,
+            "name": self._robot_name,
             "unique_id": f"{uid}_vacuum",
-            "object_id": self._robot_name.lower().replace(" ", "_"),
+            "object_id": f"{obj_id}_local",
             "device": self._device_info,
             "state_topic": f"{TOPIC_PREFIX}/{uid}/vacuum/state",
             "command_topic": f"{TOPIC_PREFIX}/{uid}/vacuum/set",
