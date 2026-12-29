@@ -403,18 +403,25 @@ class CloudScraper:
                     version_ids.append(pinfo["user_pmapv_id"])
 
                 rooms = []
+                umf_data = None
                 used_version = ""
                 for vid in version_ids:
-                    rooms = await self._get_map_rooms(session, aws_creds, blid, pmap_id, vid, discovery)
+                    rooms, umf_data = await self._get_map_rooms(session, aws_creds, blid, pmap_id, vid, discovery)
                     if rooms:
                         used_version = vid
                         break
+
+                # Generate bitmap from UMF polygon data
+                bitmap = None
+                if umf_data:
+                    bitmap = self._render_map_from_umf(umf_data, rooms)
 
                 result.append({
                     "pmap_id": pmap_id,
                     "user_pmapv_id": used_version or version_ids[0],
                     "name": "",
                     "rooms": rooms,
+                    "bitmap": bitmap,
                 })
 
             if any(m["rooms"] for m in result):
@@ -434,12 +441,14 @@ class CloudScraper:
                         p2map_id = m.get("p2map_id", m.get("pmap_id", ""))
                         active_vid = m.get("active_p2mapv_id", m.get("active_pmapv_id", ""))
                         if p2map_id and active_vid:
-                            rooms = await self._get_map_rooms(session, aws_creds, blid, p2map_id, active_vid, discovery)
+                            rooms, umf_data = await self._get_map_rooms(session, aws_creds, blid, p2map_id, active_vid, discovery)
+                            bitmap = self._render_map_from_umf(umf_data, rooms) if umf_data else None
                             result.append({
                                 "pmap_id": p2map_id,
                                 "user_pmapv_id": active_vid,
                                 "name": m.get("name", ""),
                                 "rooms": rooms,
+                                "bitmap": bitmap,
                             })
                     if result:
                         return result
@@ -461,12 +470,14 @@ class CloudScraper:
                         p2map_id = m.get("p2map_id", "")
                         active_vid = m.get("active_p2mapv_id", "")
                         if p2map_id and active_vid:
-                            rooms = await self._get_map_rooms(session, aws_creds, blid, p2map_id, active_vid, discovery)
+                            rooms, umf_data = await self._get_map_rooms(session, aws_creds, blid, p2map_id, active_vid, discovery)
+                            bitmap = self._render_map_from_umf(umf_data, rooms) if umf_data else None
                             result.append({
                                 "pmap_id": p2map_id,
                                 "user_pmapv_id": active_vid,
                                 "name": m.get("name", ""),
                                 "rooms": rooms,
+                                "bitmap": bitmap,
                             })
         except Exception as e:
             logger.warning("Generic p2maps failed: %s", e)
@@ -476,10 +487,9 @@ class CloudScraper:
     async def _get_map_rooms(
         self, session: aiohttp.ClientSession, aws_creds: _AwsCredentials,
         blid: str, pmap_id: str, version_id: str, discovery: _DiscoveryInfo,
-    ) -> list[dict]:
-        """Fetch map version document to get region/room names. Tries multiple endpoints."""
+    ) -> tuple[list[dict], dict | None]:
+        """Fetch map version document to get region/room names. Returns (regions, umf_data)."""
         base = discovery.http_base_auth.rstrip("/")
-        regions = []
 
         # Try per-robot versioned endpoint first (most likely to work)
         endpoints = [
@@ -498,15 +508,14 @@ class CloudScraper:
                         continue
                     data = json.loads(body)
 
-                    # Try multiple known locations for room data
                     regions = self._extract_regions(data)
                     if regions:
                         logger.info("Found %d regions from %s", len(regions), url.replace(base, ""))
-                        return regions
+                        return regions, data
             except Exception as e:
                 logger.warning("Endpoint %s failed: %s", url.replace(base, ""), e)
 
-        return regions
+        return [], None
 
     @staticmethod
     def _extract_regions(data: dict) -> list[dict]:
@@ -526,14 +535,33 @@ class CloudScraper:
 
         # Format 2: UMF format - regions nested inside maps[].regions[]
         for map_obj in data.get("maps", []):
+            # Build point lookup from map's points array
+            points = {}
+            for pt in map_obj.get("points", []):
+                pid = str(pt.get("id", ""))
+                points[pid] = (pt.get("x", 0), pt.get("y", 0))
+
             for region in map_obj.get("regions", []):
                 rid = str(region.get("id", ""))
                 name = region.get("name", f"Room {rid}")
                 rtype = region.get("type", region.get("region_type", "rid"))
+
+                # Resolve polygon from geometry.ids → actual coordinates
+                polygon = []
+                geom = region.get("geometry", {})
+                if geom.get("type") == "polygon" and "ids" in geom:
+                    # ids is a list of rings, each ring is a list of point IDs
+                    for ring in geom["ids"]:
+                        for pid in ring:
+                            pt = points.get(str(pid))
+                            if pt:
+                                polygon.append(list(pt))
+
                 regions.append({
                     "region_id": rid,
                     "name": name,
                     "type": rtype,
+                    "polygon": polygon,
                 })
         if regions:
             return regions
@@ -547,6 +575,77 @@ class CloudScraper:
             })
 
         return regions
+
+    @staticmethod
+    def _render_map_from_umf(umf_data: dict, rooms: list[dict]) -> bytes | None:
+        """Render a PNG map image from UMF polygon data."""
+        try:
+            import io
+            from PIL import Image, ImageDraw
+
+            # Collect all polygon points to determine bounds
+            all_points = []
+            for room in rooms:
+                for pt in room.get("polygon", []):
+                    all_points.append(pt)
+
+            if not all_points:
+                logger.warning("No polygon data to render map")
+                return None
+
+            xs = [p[0] for p in all_points]
+            ys = [p[1] for p in all_points]
+            min_x, max_x = min(xs), max(xs)
+            min_y, max_y = min(ys), max(ys)
+
+            # Add padding
+            pad = 20
+            width = max_x - min_x + 2 * pad
+            height = max_y - min_y + 2 * pad
+
+            # Scale to reasonable image size (max 800px)
+            scale = min(800 / max(width, 1), 800 / max(height, 1), 1.0)
+            if scale < 0.1:
+                scale = 0.1
+            img_w = int(width * scale)
+            img_h = int(height * scale)
+
+            img = Image.new('RGBA', (img_w, img_h), (13, 13, 26, 255))
+            draw = ImageDraw.Draw(img)
+
+            palette = [
+                (233, 69, 96), (15, 142, 168), (76, 175, 80), (255, 152, 0),
+                (156, 39, 176), (0, 188, 212), (205, 220, 57), (255, 87, 34),
+                (96, 125, 139), (121, 85, 72),
+            ]
+
+            for i, room in enumerate(rooms):
+                poly = room.get("polygon", [])
+                if len(poly) < 3:
+                    continue
+
+                # Transform coordinates to image space
+                img_poly = []
+                for pt in poly:
+                    px = int((pt[0] - min_x + pad) * scale)
+                    py = int((pt[1] - min_y + pad) * scale)
+                    img_poly.append((px, py))
+
+                color = palette[i % len(palette)]
+                fill = color + (80,)  # semi-transparent
+                outline = color + (200,)
+                draw.polygon(img_poly, fill=fill, outline=outline)
+
+            buf = io.BytesIO()
+            img.save(buf, format='PNG')
+            logger.info("Generated map image: %dx%d, %d bytes", img_w, img_h, buf.tell())
+            return buf.getvalue()
+        except ImportError:
+            logger.warning("Pillow not installed, cannot render map image")
+            return None
+        except Exception as e:
+            logger.warning("Map rendering failed: %s", e)
+            return None
 
     async def _get_favorites(
         self, session: aiohttp.ClientSession, aws_creds: _AwsCredentials, blid: str, discovery: _DiscoveryInfo

@@ -8,10 +8,50 @@ import aiohttp
 from fastapi import APIRouter, Request, HTTPException
 from pydantic import BaseModel
 
+from app.mqtt_client import RoombaMQTT
+
 router = APIRouter(prefix="/api/cloud", tags=["cloud"])
 logger = logging.getLogger(__name__)
 
 SUPERVISOR_API = "http://supervisor/core/api"
+
+
+def _connect_mqtt(app, robot_ip: str) -> None:
+    """Connect (or reconnect) MQTT after import."""
+    db = app.state.db
+    scraper = app.state.scraper
+    # Get robot data that was just saved
+    import asyncio
+    loop = asyncio.get_event_loop()
+
+    async def _do_connect():
+        robot = await db.get_first_robot()
+        if not robot:
+            logger.warning("No robot in DB after import, cannot connect MQTT")
+            return
+
+        # Disconnect old MQTT if any
+        old_mqtt = getattr(app.state, 'mqtt', None)
+        if old_mqtt and hasattr(old_mqtt, 'disconnect') and callable(old_mqtt.disconnect):
+            try:
+                old_mqtt.disconnect()
+            except Exception:
+                pass
+
+        try:
+            mqtt = RoombaMQTT(
+                ip=robot["ip"],
+                blid=robot["blid"],
+                password=robot["mqtt_password"],
+                port=8883,
+            )
+            mqtt.connect()
+            app.state.mqtt = mqtt
+            logger.info("MQTT reconnected to robot at %s after import", robot["ip"])
+        except Exception as e:
+            logger.error("MQTT connect after import failed: %s", e)
+
+    asyncio.create_task(_do_connect())
 
 
 class ImportRequest(BaseModel):
@@ -26,7 +66,12 @@ async def trigger_import(request: Request, body: ImportRequest) -> dict:
     if scraper.status == "running":
         raise HTTPException(409, "Import already running")
 
-    asyncio.create_task(scraper.import_from_cloud(body.email, body.password, body.robot_ip))
+    async def _import_and_connect():
+        await scraper.import_from_cloud(body.email, body.password, body.robot_ip)
+        # After successful import, connect MQTT to the robot
+        _connect_mqtt(request.app, body.robot_ip)
+
+    asyncio.create_task(_import_and_connect())
     return {"ok": True, "status": "running"}
 
 
