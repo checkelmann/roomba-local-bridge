@@ -196,6 +196,7 @@ class HAMqttBridge:
             "object_id": f"{obj_id}_local",
             "device": self._device_info,
             "state_topic": f"{TOPIC_PREFIX}/{uid}/vacuum/state",
+            "state_value_template": "{{ value_json.state }}",
             "command_topic": f"{TOPIC_PREFIX}/{uid}/vacuum/set",
             "json_attributes_topic": f"{TOPIC_PREFIX}/{uid}/vacuum/attributes",
             "fan_speed_list": ["eco", "normal", "boost"],
@@ -270,7 +271,8 @@ class HAMqttBridge:
         )
 
         # Publish initial state so entity doesn't show "unknown"
-        self._client.publish(f"{TOPIC_PREFIX}/{uid}/vacuum/state", "docked", retain=True)
+        self._client.publish(f"{TOPIC_PREFIX}/{uid}/vacuum/state",
+                             json.dumps({"state": "docked", "battery_level": 0}), retain=True)
         self._client.publish(f"{TOPIC_PREFIX}/{uid}/battery/state", "0", retain=True)
         self._client.publish(f"{TOPIC_PREFIX}/{uid}/status/state", "idle", retain=True)
         self._client.publish(f"{TOPIC_PREFIX}/{uid}/phase/state", "idle", retain=True)
@@ -303,7 +305,9 @@ class HAMqttBridge:
             "unknown": "idle",
         }
         ha_state = ha_state_map.get(status, "idle")
-        self._client.publish(f"{TOPIC_PREFIX}/{uid}/vacuum/state", ha_state, retain=True)
+        battery = state.get("battery", 0)
+        vacuum_payload = json.dumps({"state": ha_state, "battery_level": battery})
+        self._client.publish(f"{TOPIC_PREFIX}/{uid}/vacuum/state", vacuum_payload, retain=True)
 
         # Vacuum attributes (rooms, pmap_id etc.)
         attrs = {
