@@ -22,6 +22,10 @@ class RoombaLocalCardEditor extends HTMLElement {
     return this._config.entity || '';
   }
 
+  get _cameraEntity() {
+    return this._config.camera_entity || '';
+  }
+
   _render() {
     if (!this.shadowRoot) {
       this.attachShadow({ mode: 'open' });
@@ -49,6 +53,11 @@ class RoombaLocalCardEditor extends HTMLElement {
           <input id="entity" type="text" value="${this._entity}" placeholder="vacuum.robby_2" />
           <span class="hint">MQTT Vacuum Entity aus dem Roomba Local Bridge Add-on</span>
         </label>
+        <label>
+          Kamera Entity (optional)
+          <input id="camera_entity" type="text" value="${this._cameraEntity}" placeholder="camera.robby_karte" />
+          <span class="hint">Zeigt die Raumkarte anstelle der Raum-Chips</span>
+        </label>
       </div>
     `;
     this.shadowRoot.querySelectorAll('input').forEach((el) => {
@@ -58,9 +67,16 @@ class RoombaLocalCardEditor extends HTMLElement {
 
   _valueChanged() {
     const entity = this.shadowRoot.getElementById('entity').value.trim();
+    const camera_entity = this.shadowRoot.getElementById('camera_entity').value.trim();
+    const newConfig = { ...this._config, entity };
+    if (camera_entity) {
+      newConfig.camera_entity = camera_entity;
+    } else {
+      delete newConfig.camera_entity;
+    }
     this.dispatchEvent(
       new CustomEvent('config-changed', {
-        detail: { config: { ...this._config, entity } },
+        detail: { config: newConfig },
         bubbles: true,
         composed: true,
       })
@@ -194,6 +210,16 @@ class RoombaLocalCard extends HTMLElement {
     if (attrs._mqtt_uid) return attrs._mqtt_uid;
     // Fallback: try common pattern
     return 'roomba';
+  }
+
+  _getMapImageUrl() {
+    if (!this._hass || !this._config.camera_entity) return null;
+    const camState = this._hass.states[this._config.camera_entity];
+    if (!camState) return null;
+    const picUrl = camState.attributes.entity_picture;
+    if (!picUrl) return null;
+    // HA provides relative URLs like /api/camera_proxy/camera.robby_karte
+    return picUrl;
   }
 
   _getRooms(stateObj) {
@@ -372,6 +398,26 @@ class RoombaLocalCard extends HTMLElement {
           color: ${battery != null && battery <= 20 ? 'var(--danger)' : 'var(--subtext)'};
         }
 
+        /* Map */
+        .map-container {
+          border-radius: 10px;
+          overflow: hidden;
+          background: var(--chip-bg);
+          position: relative;
+        }
+        .map-container img {
+          width: 100%;
+          display: block;
+          object-fit: contain;
+          max-height: 300px;
+        }
+        .map-placeholder {
+          padding: 40px 16px;
+          text-align: center;
+          color: var(--subtext);
+          font-size: 0.85em;
+        }
+
         /* Rooms */
         .section-label {
           font-size: 0.75em;
@@ -502,7 +548,19 @@ class RoombaLocalCard extends HTMLElement {
           </div>` : ''}
         </div>
 
-        <!-- Room chips -->
+        <!-- Room selection: map or chips -->
+        ${this._config.camera_entity ? `
+        <div class="map-container">
+          ${this._getMapImageUrl() ? `
+            <img src="${this._getMapImageUrl()}" alt="Raumkarte" />
+          ` : `
+            <div class="map-placeholder">
+              <ha-icon icon="mdi:map-outline" style="--mdc-icon-size:32px;opacity:0.5"></ha-icon>
+              <div style="margin-top:8px">Karte wird geladen...</div>
+            </div>
+          `}
+        </div>
+        ` : `
         <div>
           <div class="section-label">Räume auswählen</div>
           <div class="rooms">
@@ -516,6 +574,7 @@ class RoombaLocalCard extends HTMLElement {
             }
           </div>
         </div>
+        `}
 
         <!-- Action buttons -->
         <div class="actions">
